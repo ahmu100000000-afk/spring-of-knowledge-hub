@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""
+System cleanup router for database maintenance operations.
+"""
+
+from fastapi import APIRouter, Depends, HTTPException
+from typing import List, Dict, Any
+from datetime import datetime, timedelta
+from ..db import get_db
+from ..utils.rbac import get_current_user as rbac_get_current_user
+import logging
+
+router = APIRouter(prefix="/system/cleanup", tags=["system-cleanup"])
+logger = logging.getLogger(__name__)
+
+@router.get("/stats")
+async def get_cleanup_stats(
+    current_user: dict = Depends(rbac_get_current_user),
+    db = Depends(get_db)
+):
+    """Get statistics about cleanup operations."""
+
+    # Check if user is super admin
+    if current_user.get('role') != 'supersuperadmin':
+        raise HTTPException(status_code=403, detail="Super admin access required")
+
+    try:
+        stats = {}
+
+        # Count audit logs older than 90 days
+        ninety_days_ago = datetime.utcnow() - timedelta(days=90)
+        audit_logs_count = await db.audit_logs.count_documents({
+            "timestamp": {"$lt": ninety_days_ago}
+        })
+        stats['auditLogs'] = audit_logs_count
+
+        # Count orphaned students (students not in any class)
+        # First get all student IDs that are in classes
+        enrolled_students = await db.student_enrollments.distinct("student_id")
+        orphaned_students_count = await db.students.count_documents({
+            "_id": {"$nin": enrolled_students}
+        })
+        stats['orphanedStudents'] = orphaned_students_count
+
+        # Count orphaned payments (payments without valid student references)
+        all_student_ids = await db.students.distinct("_id")
+        orphaned_payments_count = await db.payments.count_documents({
+            "student_id": {"$nin": all_student_ids}
+        })
+        stats['orphanedPayments'] = orphaned_payments_count
+
+        # Count temporary files/sessions (example - adjust based on your schema)
+        old_sessions_count = await db.user_sessions.count_documents({
+            "expires_at": {"$lt": datetime.utcnow()}
+        }) if "user_sessions" in await db.list_collection_names() else 0
+        stats['oldSessions'] = old_sessions_count
+
+        # Mock temp files count (you can implement based on your file storage)
+        stats['tempFiles'] = 0
+
+        # Count potential duplicates (students with same name and branch)
+        pipeline = [
+            {
+                "$group": {
+                    "_id": {
+                        "name": "$name",
+                        "branch_id": "$branch_id"
+                    },
+                    "count": {"$sum": 1},
+                    "docs": {"$push": "$_id"}
+                }
+            },
+            {
+                "$match": {
+                    "count": {"$gt": 1}
+                }
+            }
+        ]
+
+        duplicate_groups = await db.students.aggregate(pipeline).to_list(None)
+        duplicate_count = sum(group['count'] - 1 for group in duplicate_groups)  # Keep one, count the rest
+        stats['duplicateRecords'] = duplicate_count
+
+        logger.info(f"Cleanup stats viewed by user {current_user.get('_id')}: {stats}")
+
+        return stats
+
+    except Exception as e:
+        logger.error(f"Error fetching cleanup stats: {e}")
+        raise HTTPException(status_code=500, detail="Failed to fetch cleanup statistics")
+
+@router.post("/execute")
+async def execute_cleanup(
+    request: Dict[str, Any],
+    current_user: dict = Depends(rbac_get_current_user),
+    db = Depends(get_db)
+):
+    """Execute selected cleanup operations."""
+
+    # Check if user is super admin
+    if current_user.get('role') != 'supersuperadmin':
+        raise HTTPException(status_code=403, detail="Super admin access required")
+
+    operations = request.get('operations', [])
+    retention_days = request.get('retentionDays', 90)
+
+    if not operations:
+        raise HTTPException(status_code=400, detail="No operations selected")
+
+    results = {}
+
+    try:
+        # Log the cleanup operation start
+        logger.info(f"Cleanup operation started by user {current_user.get('_id')}: operations={operations}, retention_days={retention_days}")
+
+        for operation in operations:
+            if operation == 'audit-logs':
+                # Delete old audit logs
+                cutoff_date = datetime.utcnow() - timedelta(days=retention_days)
+                result = await db.audit_logs.delete_many({
+                    "timestamp": {"$lt": cutoff_date}
+                })
+                results[operation] = {"deleted_count": result.deleted_count}
+
+            elif operation == 'orphaned-students':
+                # Delete students not enrolled in any class
+                enrolled_students = await db.student_enrollments.distinct("student_id")
+                result = await db.students.delete_many({
+                    "_id": {"$nin": enrolled_students}
+                })
+                results[operation] = {"deleted_count": result.deleted_count}
+
+            elif operation == 'orphaned-payments':
+                # Delete payments without valid student references
+                all_student_ids = await db.students.distinct("_id")
+                result = await db.payments.delete_many({
+                    "student_id": {"$nin": all_student_ids}
+                })
+                results[operation] = {"deleted_count": result.deleted_count}
+
+            elif operation == 'old-sessions':
+                # Delete expired sessions
+                if "user_sessions" in await db.list_collection_names():
+                    result = await db.user_sessions.delete_many({
+                        "expires_at": {"$lt": datetime.utcnow()}
+                    })
+                    results[operation] = {"deleted_count": result.deleted_count}
+                else:
+                    results[operation] = {"deleted_count": 0}
+
+            elif operation == 'temp-files':
+                # Placeholder for temp files cleanup
+                # Implement based on your file storage system
+                results[operation] = {"deleted_count": 0, "note": "Temp files cleanup not implemented"}
+
+            elif operation == 'duplicate-records':
+                # Remove duplicate student records
+                pipeline = [
+                    {
+                        "$group": {
+                            "_id": {
+                                "name": "$name",
+                                "branch_id": "$branch_id"
+                            },
+                            "count": {"$sum": 1},
+                            "docs": {"$push": "$_id"}
+                        }
+                    },
+                    {
+                        "$match": {
+                            "count": {"$gt": 1}
+                        }
+                    }
+                ]
+
+                duplicate_groups = await db.students.aggregate(pipeline).to_list(None)
+                deleted_count = 0
+
+                for group in duplicate_groups:
+                    # Keep the first document, delete the rest
+                    docs_to_delete = group['docs'][1:]
+                    if docs_to_delete:
+                        result = await db.students.delete_many({
+                            "_id": {"$in": docs_to_delete}
+                        })
+                        deleted_count += result.deleted_count
+
+                results[operation] = {"deleted_count": deleted_count}
+
+        # Log successful completion
+        logger.info(f"Cleanup operation completed by user {current_user.get('_id')}: operations={operations}, results={results}")
+
+        return {
+            "message": "Cleanup operations completed successfully",
+            "results": results
+        }
+
+    except Exception as e:
+        logger.error(f"Error during cleanup operations: {e}")
+
+        # Log the error
+        logger.error(f"Cleanup operation failed for user {current_user.get('_id')}: operations={operations}, error={str(e)}")
+
+        raise HTTPException(status_code=500, detail=f"Cleanup operation failed: {str(e)}")
+
+@router.post("/backup-recommendation")
+async def get_backup_recommendation(
+    current_user: dict = Depends(rbac_get_current_user),
+    db = Depends(get_db)
+):
+    """Get backup recommendations before cleanup."""
+
+    # Check if user is super admin
+    if current_user.get('role') != 'supersuperadmin':
+        raise HTTPException(status_code=403, detail="Super admin access required")
+
+    try:
+        # Check last backup date
+        last_backup = await db.backup_logs.find_one(
+            {"status": "completed"},
+            sort=[("started_at", -1)]
+        )
+
+        recommendation = {
+            "should_backup": True,
+            "last_backup": None,
+            "backup_age_days": None,
+            "critical_collections": [
+                "students",
+                "payments",
+                "users",
+                "classes",
+                "grades"
+            ]
+        }
+
+        if last_backup:
+            last_backup_date = last_backup.get('started_at')
+            if last_backup_date:
+                age = (datetime.utcnow() - last_backup_date).days
+                recommendation["last_backup"] = last_backup_date.isoformat()
+                recommendation["backup_age_days"] = age
+                recommendation["should_backup"] = age > 1  # Recommend backup if older than 1 day
+
+        return recommendation
+
+    except Exception as e:
+        logger.error(f"Error getting backup recommendation: {e}")
+        raise HTTPException(status_code=500, detail="Failed to get backup recommendation")

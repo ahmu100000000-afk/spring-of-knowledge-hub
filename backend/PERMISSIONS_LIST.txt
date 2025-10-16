@@ -1,0 +1,299 @@
+================================================================================
+ALL 108 PERMISSIONS - COMPLETE LIST
+================================================================================
+Last Updated: October 9, 2025
+
+================================================================================
+USER MANAGEMENT (6 permissions)
+================================================================================
+user.create                 - Create new users
+user.read                   - View users
+user.update                 - Update user information
+user.delete                 - Delete users
+user.manage                 - Full user management (grants all CRUD)
+user.manage_superadmins     - Manage superadmin users (SUPERADMIN exclusive)
+
+================================================================================
+STUDENT MANAGEMENT (5 permissions)
+================================================================================
+student.create              - Create new students
+student.read                - View students
+student.update              - Update student information
+student.delete              - Delete students
+student.manage              - Full student management (grants all CRUD)
+
+================================================================================
+CLASS MANAGEMENT (5 permissions)
+================================================================================
+class.create                - Create new classes
+class.read                  - View classes
+class.update                - Update class information
+class.delete                - Delete classes
+class.manage                - Full class management (grants all CRUD)
+
+================================================================================
+TEACHER MANAGEMENT (5 permissions)
+================================================================================
+teacher.create              - Create new teachers
+teacher.read                - View teachers
+teacher.update              - Update teacher information
+teacher.delete              - Delete teachers
+teacher.manage              - Full teacher management (grants all CRUD)
+
+================================================================================
+ATTENDANCE MANAGEMENT (5 permissions)
+================================================================================
+attendance.create           - Record attendance
+attendance.read             - View attendance records
+attendance.update           - Update attendance records
+attendance.delete           - Delete attendance records
+attendance.manage           - Full attendance management (grants all CRUD)
+
+================================================================================
+PAYMENT MANAGEMENT (5 permissions)
+================================================================================
+payment.create              - Create payment records
+payment.read                - View payment records
+payment.update              - Update payment records
+payment.delete              - Delete payment records
+payment.manage              - Full payment management (grants all CRUD)
+
+================================================================================
+GRADE MANAGEMENT (5 permissions)
+================================================================================
+grade.create                - Create grade records
+grade.read                  - View grades
+grade.update                - Update grades
+grade.delete                - Delete grades
+grade.manage                - Full grade management (grants all CRUD)
+
+================================================================================
+EXAM MANAGEMENT (5 permissions)
+================================================================================
+exam.create                 - Create exams
+exam.read                   - View exams
+exam.update                 - Update exams
+exam.delete                 - Delete exams
+exam.manage                 - Full exam management (grants all CRUD)
+
+================================================================================
+CALENDAR MANAGEMENT (5 permissions)
+================================================================================
+calendar.create             - Create calendar events
+calendar.read               - View calendar
+calendar.update             - Update calendar events
+calendar.delete             - Delete calendar events
+calendar.manage             - Full calendar management (grants all CRUD)
+
+================================================================================
+TIMETABLE MANAGEMENT (5 permissions)
+================================================================================
+timetable.create            - Create timetables
+timetable.read              - View timetables
+timetable.update            - Update timetables
+timetable.delete            - Delete timetables
+timetable.manage            - Full timetable management (grants all CRUD)
+
+================================================================================
+SUBJECT MANAGEMENT (5 permissions)
+================================================================================
+subject.create              - Create subjects
+subject.read                - View subjects
+subject.update              - Update subjects
+subject.delete              - Delete subjects
+subject.manage              - Full subject management (grants all CRUD)
+
+================================================================================
+COMMUNICATION MANAGEMENT (5 permissions)
+================================================================================
+communication.create        - Create communications
+communication.read          - View communications
+communication.update        - Update communications
+communication.delete        - Delete communications
+communication.manage        - Full communication management (grants all CRUD)
+
+================================================================================
+DISCIPLINE MANAGEMENT (5 permissions)
+================================================================================
+discipline.create           - Create discipline records
+discipline.read             - View discipline records
+discipline.update           - Update discipline records
+discipline.delete           - Delete discipline records
+discipline.manage           - Full discipline management (grants all CRUD)
+
+================================================================================
+INVENTORY MANAGEMENT (5 permissions)
+================================================================================
+inventory.create            - Create inventory items
+inventory.read              - View inventory
+inventory.update            - Update inventory items
+inventory.delete            - Delete inventory items
+inventory.manage            - Full inventory management (grants all CRUD)
+
+================================================================================
+FEE MANAGEMENT (5 permissions)
+================================================================================
+fee.create                  - Create fee structures
+fee.read                    - View fee structures
+fee.update                  - Update fee structures
+fee.delete                  - Delete fee structures
+fee.manage                  - Full fee management (grants all CRUD)
+
+================================================================================
+REPORT MANAGEMENT (8 permissions)
+================================================================================
+report.create               - Create reports
+report.read                 - View reports
+report.update               - Update reports
+report.delete               - Delete reports
+report.manage               - Full report management (grants all CRUD)
+report.export               - Export reports
+report.financial            - View financial reports
+report.view                 - View reports (legacy)
+
+================================================================================
+BRANCH MANAGEMENT (5 permissions)
+================================================================================
+branch.create               - Create branches
+branch.read                 - View branches
+branch.update               - Update branches
+branch.delete               - Delete branches
+branch.manage               - Full branch management (grants all CRUD)
+
+================================================================================
+NOTIFICATION MANAGEMENT (5 permissions)
+================================================================================
+notification.create         - Create notifications
+notification.read           - View notifications
+notification.update         - Update notifications
+notification.delete         - Delete notifications
+notification.manage         - Full notification management (grants all CRUD)
+
+================================================================================
+ANNOUNCEMENT MANAGEMENT (5 permissions)
+================================================================================
+announcement.create         - Create announcements
+announcement.read           - View announcements
+announcement.update         - Update announcements
+announcement.delete         - Delete announcements
+announcement.manage         - Full announcement management (grants all CRUD)
+
+================================================================================
+BACKUP MANAGEMENT (5 permissions)
+================================================================================
+backup.create               - Create backups
+backup.read                 - View backups
+backup.update               - Update backup settings
+backup.delete               - Delete backups
+backup.manage               - Full backup management (grants all CRUD)
+
+================================================================================
+SYSTEM ADMINISTRATION (4 permissions)
+================================================================================
+system.settings             - Manage system settings
+system.manage_permissions   - Manage permissions
+system.manage_roles         - Manage roles
+system.cleanup              - Perform database cleanup (SUPERADMIN exclusive)
+
+================================================================================
+PERMISSION SUMMARY
+================================================================================
+Total Permissions:          108
+.manage Permissions:        23
+Complete CRUD Resources:    20
+Special Permissions:        8
+
+================================================================================
+ALL 23 .MANAGE PERMISSIONS
+================================================================================
+1.  user.manage
+2.  user.manage_superadmins
+3.  student.manage
+4.  class.manage
+5.  teacher.manage
+6.  attendance.manage
+7.  payment.manage
+8.  grade.manage
+9.  exam.manage
+10. calendar.manage
+11. timetable.manage
+12. subject.manage
+13. communication.manage
+14. discipline.manage
+15. inventory.manage
+16. fee.manage
+17. report.manage
+18. branch.manage
+19. notification.manage
+20. announcement.manage
+21. backup.manage
+22. system.manage_permissions
+23. system.manage_roles
+
+================================================================================
+ROLE PERMISSIONS COUNT
+================================================================================
+superadmin:      108 permissions (ALL)
+super_admin:     106 permissions (all except 2 exclusives)
+hq_admin:        43 permissions (20 .manage)
+branch_admin:    36 permissions (15 .manage)
+hq_registrar:    22 permissions (0 .manage)
+registrar:       20 permissions (0 .manage)
+admin (legacy):  32 permissions (13 .manage)
+teacher:         16 permissions (0 .manage)
+student:         9 permissions (0 .manage)
+parent:          11 permissions (0 .manage)
+
+================================================================================
+NEW PERMISSIONS ADDED (October 9, 2025)
+================================================================================
+Total: 25 new permissions
+
+announcement.create         ✅ NEW
+announcement.read           ✅ NEW
+announcement.update         ✅ NEW
+announcement.delete         ✅ NEW
+
+attendance.create           ✅ NEW
+attendance.update           ✅ NEW
+attendance.delete           ✅ NEW
+attendance.manage           ✅ NEW
+
+backup.create               ✅ NEW
+backup.read                 ✅ NEW
+backup.update               ✅ NEW
+backup.delete               ✅ NEW
+
+class.create                ✅ NEW
+class.delete                ✅ NEW
+
+exam.create                 ✅ NEW
+exam.update                 ✅ NEW
+exam.delete                 ✅ NEW
+exam.manage                 ✅ NEW
+
+grade.delete                ✅ NEW
+
+notification.create         ✅ NEW
+notification.read           ✅ NEW
+notification.update         ✅ NEW
+notification.delete         ✅ NEW
+
+report.update               ✅ NEW
+report.delete               ✅ NEW
+
+================================================================================
+PERMISSION CHECKING LOGIC
+================================================================================
+
+If user has {resource}.manage → Grants ALL CRUD for that resource
+
+Example:
+  User has: ["student.manage"]
+
+  Check student.create → TRUE ✅
+  Check student.read   → TRUE ✅
+  Check student.update → TRUE ✅
+  Check student.delete → TRUE ✅
+
+================================================================================

@@ -1,0 +1,1133 @@
+from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks
+from motor.motor_asyncio import AsyncIOMotorCollection
+from bson import ObjectId
+from typing import List, Optional, Dict, Any
+from datetime import datetime, timedelta
+from pydantic import BaseModel, Field
+import uuid
+import logging
+
+from ..models.notifications import (
+    Notification, NotificationTemplate, NotificationRecipient,
+    NotificationPreference, NotificationQueue, NotificationBatch,
+    NotificationCampaign, NotificationAnalytics, PushNotificationDevice,
+    NotificationSettings, NotificationType, NotificationPriority,
+    NotificationChannel, NotificationStatus, RecipientType
+)
+
+# Create input model for notification creation
+class NotificationCreate(BaseModel):
+    title: str
+    message: str
+    notification_type: NotificationType
+    priority: NotificationPriority = NotificationPriority.MEDIUM
+    recipient_type: RecipientType
+    channels: List[NotificationChannel] = [NotificationChannel.IN_APP]
+    scheduled_for: Optional[datetime] = None
+    action_url: Optional[str] = None
+    action_text: Optional[str] = None
+    target_users: List[str] = []
+    target_roles: List[str] = []
+    target_branches: List[str] = []
+    target_classes: List[str] = []
+    target_grade_levels: List[str] = []
+    content: Optional[str] = None
+    attachments: List[str] = []
+    tags: List[str] = []
+
+# Create input model for template creation
+class TemplateCreate(BaseModel):
+    name: str
+    description: Optional[str] = None
+    title: str  # Will be copied to title_template
+    message: str  # Will be copied to message_template
+    notification_type: NotificationType
+    priority: NotificationPriority = NotificationPriority.MEDIUM
+    channels: List[NotificationChannel] = [NotificationChannel.IN_APP]
+    action_url: Optional[str] = None
+    action_text: Optional[str] = None
+    tags: List[str] = []
+    variables: List[str] = []  # Template variables like {{student_name}}
+
+# Create input model for preference updates
+class PreferenceUpdate(BaseModel):
+    # Channel Preferences
+    email_enabled: Optional[bool] = None
+    sms_enabled: Optional[bool] = None
+    push_enabled: Optional[bool] = None
+    whatsapp_enabled: Optional[bool] = None
+    in_app_enabled: Optional[bool] = None
+
+    # Type Preferences
+    announcements: Optional[bool] = None
+    emergency: Optional[bool] = None
+    events: Optional[bool] = None
+    academic: Optional[bool] = None
+    payment_reminders: Optional[bool] = None
+    attendance_alerts: Optional[bool] = None
+    exam_notifications: Optional[bool] = None
+    assignment_due: Optional[bool] = None
+    disciplinary: Optional[bool] = None
+    transport: Optional[bool] = None
+    library: Optional[bool] = None
+    system: Optional[bool] = None
+
+    # Time Preferences
+    quiet_hours_start: Optional[str] = None
+    quiet_hours_end: Optional[str] = None
+    weekend_notifications: Optional[bool] = None
+
+    # Digest Settings
+    daily_digest: Optional[bool] = None
+    weekly_digest: Optional[bool] = None
+from ..db import (
+    get_notifications_collection, get_notification_templates_collection,
+    get_notification_recipients_collection, get_notification_preferences_collection,
+    get_notification_queue_collection, get_notification_batches_collection,
+    get_notification_campaigns_collection, get_notification_analytics_collection,
+    get_push_devices_collection, get_notification_settings_collection,
+    get_user_collection, get_student_collection
+)
+from ..utils.dynamic_rbac import get_current_user_permissions
+
+router = APIRouter()
+logger = logging.getLogger(__name__)
+
+
+def generate_notification_code(prefix: str) -> str:
+    """Generate unique notification code"""
+    timestamp = datetime.now().strftime("%Y%m%d%H%M")
+    unique_id = str(uuid.uuid4())[:8].upper()
+    return f"{prefix}-{timestamp}-{unique_id}"
+
+
+# Notifications CRUD
+@router.post("/", response_model=Dict[str, Any])
+@router.post("", response_model=Dict[str, Any])  # Support both with and without trailing slash
+async def create_notification(
+    notification: NotificationCreate,
+    background_tasks: BackgroundTasks,
+    current_user: dict = Depends(get_current_user_permissions),
+    notifications_collection: AsyncIOMotorCollection = Depends(get_notifications_collection)
+):
+    """Create a new notification"""
+    user_permissions = set(current_user.get('permissions', []))
+
+    # Check notification permissions using simplified RBAC logic
+    # If user has notification.manage, they can create notifications
+    can_create = any(perm in user_permissions for perm in [
+        'notification.create',
+        'notification.manage',
+        'announcement.create',  # Some users might have announcement permissions
+        'announcement.manage'
+    ])
+
+    # Superadmin always has access
+    if current_user.get('role') in ['superadmin', 'super_admin']:
+        can_create = True
+
+    if not can_create:
+        raise HTTPException(status_code=403, detail="Not authorized to create notifications")
+
+    notification_dict = notification.dict()
+    notification_dict["notification_code"] = generate_notification_code("NOT")
+    notification_dict["sender_id"] = current_user["user_id"]
+    notification_dict["sender_name"] = current_user.get("full_name", current_user["email"])
+    notification_dict["sender_role"] = current_user["role"]
+    notification_dict["branch_id"] = current_user.get("branch_id")
+    notification_dict["created_at"] = datetime.utcnow()
+    notification_dict["updated_at"] = datetime.utcnow()
+
+    # Check if notification is scheduled for future
+    scheduled_for = notification_dict.get("scheduled_for")
+    # Handle timezone-aware vs naive datetime comparison
+    now = datetime.utcnow()
+    if scheduled_for and hasattr(scheduled_for, 'tzinfo') and scheduled_for.tzinfo is not None:
+        # scheduled_for is timezone-aware, make now timezone-aware too
+        from datetime import timezone
+        now = datetime.now(timezone.utc)
+        # Also make it offset-naive for comparison by replacing tzinfo
+        scheduled_for_naive = scheduled_for.replace(tzinfo=None) if scheduled_for.tzinfo else scheduled_for
+        is_scheduled_future = scheduled_for_naive > datetime.utcnow()
+    else:
+        # Both are naive, safe to compare
+        is_scheduled_future = scheduled_for and scheduled_for > now
+
+    if is_scheduled_future:
+        # Mark as scheduled
+        notification_dict["status"] = "scheduled"
+    else:
+        # Send immediately
+        notification_dict["status"] = "pending"
+        if not scheduled_for:
+            notification_dict["scheduled_for"] = datetime.utcnow()
+
+    result = await notifications_collection.insert_one(notification_dict)
+
+    # Only process immediately if not scheduled for future
+    if not is_scheduled_future:
+        background_tasks.add_task(process_notification, str(result.inserted_id))
+
+    status_message = "Notification scheduled successfully" if is_scheduled_future else "Notification sent successfully"
+
+    return {
+        "id": str(result.inserted_id),
+        "notification_code": notification_dict["notification_code"],
+        "status": notification_dict["status"],
+        "scheduled_for": notification_dict.get("scheduled_for").isoformat() if notification_dict.get("scheduled_for") else None,
+        "message": status_message
+    }
+
+
+@router.get("/", response_model=List[Notification])
+async def get_notifications(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=100),
+    notification_type: Optional[NotificationType] = None,
+    status: Optional[NotificationStatus] = None,
+    current_user: dict = Depends(get_current_user_permissions),
+    notifications_collection: AsyncIOMotorCollection = Depends(get_notifications_collection)
+):
+    """Get notifications with filtering"""
+    user_permissions = set(current_user.get('permissions', []))
+
+    # Check for both notification.view/read and announcement.view/read
+    can_view = any(perm in user_permissions for perm in [
+        'notification.view',
+        'notification.read',
+        'announcement.view',
+        'announcement.read',
+        'notification.manage',
+        'announcement.manage'
+    ])
+
+    # Superadmin always has access
+    if current_user.get('role') in ['superadmin', 'super_admin']:
+        can_view = True
+
+    if not can_view:
+        raise HTTPException(status_code=403, detail="Not authorized")
+    
+    filter_dict = {}
+    if notification_type:
+        filter_dict["notification_type"] = notification_type
+    if status:
+        filter_dict["status"] = status
+    
+    cursor = notifications_collection.find(filter_dict).skip(skip).limit(limit).sort("created_at", -1)
+    notifications = await cursor.to_list(length=limit)
+    
+    for notification in notifications:
+        notification["id"] = str(notification["_id"])
+        del notification["_id"]
+    
+    return [Notification(**notification) for notification in notifications]
+
+
+@router.get("/me")
+@router.get("/user-notifications")
+async def get_user_notifications(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=50),
+    unread_only: bool = False,
+    current_user: dict = Depends(get_current_user_permissions),
+    recipients_collection: AsyncIOMotorCollection = Depends(get_notification_recipients_collection)
+):
+    """Get notifications for the current user"""
+    filter_dict = {"user_id": current_user["user_id"]}
+
+    if unread_only:
+        filter_dict["read_at"] = {"$exists": False}
+
+    cursor = recipients_collection.find(filter_dict).skip(skip).limit(limit).sort("sent_at", -1)
+    user_notifications = await cursor.to_list(length=limit)
+
+    # Get the full notification details
+    notification_ids = [rec["notification_id"] for rec in user_notifications]
+    from ..db import get_db
+    db = get_db()
+    notifications_collection = db["notifications"]
+
+    notifications = await notifications_collection.find({
+        "_id": {"$in": [ObjectId(nid) for nid in notification_ids]}
+    }).to_list(length=len(notification_ids))
+
+    # Create notification map
+    notification_map = {str(n["_id"]): n for n in notifications}
+
+    # Combine notification data with recipient data
+    result = []
+    for recipient in user_notifications:
+        notification_data = notification_map.get(recipient["notification_id"])
+        if notification_data:
+            notification_data["recipient_status"] = recipient["in_app_status"]
+            notification_data["read_at"] = recipient.get("read_at")
+            notification_data["clicked"] = recipient.get("clicked", False)
+            notification_data["dismissed"] = recipient.get("dismissed", False)
+            notification_data["id"] = str(recipient["_id"])  # Use recipient ID for marking as read
+            notification_data["notification_id"] = str(notification_data["_id"])  # Keep notification ID for reference
+            del notification_data["_id"]
+            result.append(notification_data)
+
+    return {"notifications": result, "total": len(result)}
+
+
+@router.post("/mark-read/{recipient_id}")
+async def mark_notification_read(
+    recipient_id: str,
+    current_user: dict = Depends(get_current_user_permissions),
+    recipients_collection: AsyncIOMotorCollection = Depends(get_notification_recipients_collection)
+):
+    """Mark a notification as read using the recipient ID"""
+    from bson import ObjectId
+
+    # Try to convert to ObjectId if it's a valid ObjectId string
+    try:
+        recip_id = ObjectId(recipient_id) if ObjectId.is_valid(recipient_id) else recipient_id
+    except:
+        recip_id = recipient_id
+
+    result = await recipients_collection.update_one(
+        {
+            "_id": recip_id,
+            "user_id": current_user["user_id"]
+        },
+        {
+            "$set": {
+                "in_app_status": NotificationStatus.READ,
+                "read_at": datetime.utcnow()
+            }
+        }
+    )
+
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Notification not found")
+
+    return {"message": "Notification marked as read"}
+
+
+@router.post("/mark-all-read")
+async def mark_all_notifications_read(
+    current_user: dict = Depends(get_current_user_permissions),
+    recipients_collection: AsyncIOMotorCollection = Depends(get_notification_recipients_collection)
+):
+    """Mark all notifications as read for current user"""
+    result = await recipients_collection.update_many(
+        {
+            "user_id": current_user["user_id"],
+            "read_at": None  # Match notifications where read_at is None (unread)
+        },
+        {
+            "$set": {
+                "in_app_status": NotificationStatus.READ,
+                "read_at": datetime.utcnow()
+            }
+        }
+    )
+
+    return {"message": f"Marked {result.modified_count} notifications as read"}
+
+
+@router.post("/dismiss/{recipient_id}")
+async def dismiss_notification(
+    recipient_id: str,
+    current_user: dict = Depends(get_current_user_permissions),
+    recipients_collection: AsyncIOMotorCollection = Depends(get_notification_recipients_collection)
+):
+    """Dismiss a notification from bell dropdown (hides from bell but keeps in full list)"""
+    from bson import ObjectId
+
+    # Try to convert to ObjectId if it's a valid ObjectId string
+    try:
+        recip_id = ObjectId(recipient_id) if ObjectId.is_valid(recipient_id) else recipient_id
+    except:
+        recip_id = recipient_id
+
+    # Also mark as read when dismissing
+    update_data = {
+        "dismissed": True,
+        "dismissed_at": datetime.utcnow()
+    }
+
+    # If not already read, mark as read
+    recipient = await recipients_collection.find_one({
+        "_id": recip_id,
+        "user_id": current_user["user_id"]
+    })
+
+    if recipient and not recipient.get("read_at"):
+        update_data["in_app_status"] = NotificationStatus.READ
+        update_data["read_at"] = datetime.utcnow()
+
+    result = await recipients_collection.update_one(
+        {
+            "_id": recip_id,
+            "user_id": current_user["user_id"]
+        },
+        {
+            "$set": update_data
+        }
+    )
+
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Notification not found")
+
+    return {"message": "Notification dismissed from bell"}
+
+
+# Notification Templates
+@router.post("/templates", response_model=Dict[str, Any])
+async def create_notification_template(
+    template: TemplateCreate,
+    current_user: dict = Depends(get_current_user_permissions),
+    templates_collection: AsyncIOMotorCollection = Depends(get_notification_templates_collection)
+):
+    """Create a new notification template"""
+    user_permissions = set(current_user.get('permissions', []))
+
+    # Check for both notification.template.create and announcement.template.create
+    can_create = any(perm in user_permissions for perm in [
+        'notification.template.create',
+        'announcement.template.create',
+        'notification.manage',
+        'announcement.manage'
+    ])
+
+    # Superadmin always has access
+    if current_user.get('role') in ['superadmin', 'super_admin']:
+        can_create = True
+
+    if not can_create:
+        raise HTTPException(status_code=403, detail="Not authorized")
+
+    template_dict = template.dict()
+    template_dict["template_code"] = generate_notification_code("TPL")
+    template_dict["created_by"] = current_user["user_id"]
+    template_dict["created_by_name"] = current_user.get("full_name", current_user["email"])
+    template_dict["title_template"] = template_dict.pop("title")  # Rename title to title_template
+    template_dict["message_template"] = template_dict.pop("message")  # Rename message to message_template
+    template_dict["is_active"] = True
+    template_dict["usage_count"] = 0
+    template_dict["created_at"] = datetime.utcnow()
+    template_dict["updated_at"] = datetime.utcnow()
+
+    result = await templates_collection.insert_one(template_dict)
+
+    return {
+        "id": str(result.inserted_id),
+        "template_code": template_dict["template_code"],
+        "name": template_dict["name"],
+        "message": "Template created successfully"
+    }
+
+
+@router.get("/templates", response_model=List[NotificationTemplate])
+async def get_notification_templates(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=100),
+    notification_type: Optional[NotificationType] = None,
+    current_user: dict = Depends(get_current_user_permissions),
+    templates_collection: AsyncIOMotorCollection = Depends(get_notification_templates_collection)
+):
+    """Get notification templates"""
+    user_permissions = set(current_user.get('permissions', []))
+
+    # Check for both notification.template.view and announcement.template.view
+    can_view = any(perm in user_permissions for perm in [
+        'notification.template.view',
+        'announcement.template.view',
+        'notification.manage',
+        'announcement.manage'
+    ])
+
+    # Superadmin always has access
+    if current_user.get('role') in ['superadmin', 'super_admin']:
+        can_view = True
+
+    if not can_view:
+        raise HTTPException(status_code=403, detail="Not authorized")
+
+    filter_dict = {"is_active": True}
+    if notification_type:
+        filter_dict["notification_type"] = notification_type
+
+    cursor = templates_collection.find(filter_dict).skip(skip).limit(limit).sort("created_at", -1)
+    templates = await cursor.to_list(length=limit)
+
+    for template in templates:
+        template["id"] = str(template["_id"])
+        del template["_id"]
+
+    return [NotificationTemplate(**template) for template in templates]
+
+
+@router.get("/templates/{template_id}", response_model=NotificationTemplate)
+async def get_notification_template(
+    template_id: str,
+    current_user: dict = Depends(get_current_user_permissions),
+    templates_collection: AsyncIOMotorCollection = Depends(get_notification_templates_collection)
+):
+    """Get a specific notification template"""
+    user_permissions = set(current_user.get('permissions', []))
+
+    # Check for both notification.template.view and announcement.template.view
+    can_view = any(perm in user_permissions for perm in [
+        'notification.template.view',
+        'announcement.template.view',
+        'notification.manage',
+        'announcement.manage'
+    ])
+
+    # Superadmin always has access
+    if current_user.get('role') in ['superadmin', 'super_admin']:
+        can_view = True
+
+    if not can_view:
+        raise HTTPException(status_code=403, detail="Not authorized")
+
+    template = await templates_collection.find_one({"_id": ObjectId(template_id)})
+    if not template:
+        raise HTTPException(status_code=404, detail="Template not found")
+
+    template["id"] = str(template["_id"])
+    del template["_id"]
+
+    return NotificationTemplate(**template)
+
+
+@router.put("/templates/{template_id}", response_model=Dict[str, Any])
+async def update_notification_template(
+    template_id: str,
+    template: TemplateCreate,
+    current_user: dict = Depends(get_current_user_permissions),
+    templates_collection: AsyncIOMotorCollection = Depends(get_notification_templates_collection)
+):
+    """Update a notification template"""
+    user_permissions = set(current_user.get('permissions', []))
+
+    # Check for both notification.template.update and announcement.template.update
+    can_update = any(perm in user_permissions for perm in [
+        'notification.template.update',
+        'announcement.template.update',
+        'notification.manage',
+        'announcement.manage'
+    ])
+
+    # Superadmin always has access
+    if current_user.get('role') in ['superadmin', 'super_admin']:
+        can_update = True
+
+    if not can_update:
+        raise HTTPException(status_code=403, detail="Not authorized")
+
+    # Check if template exists
+    existing_template = await templates_collection.find_one({"_id": ObjectId(template_id)})
+    if not existing_template:
+        raise HTTPException(status_code=404, detail="Template not found")
+
+    # Prepare update data
+    template_dict = template.dict()
+    template_dict["title_template"] = template_dict.pop("title")
+    template_dict["message_template"] = template_dict.pop("message")
+    template_dict["updated_at"] = datetime.utcnow()
+
+    # Update template
+    await templates_collection.update_one(
+        {"_id": ObjectId(template_id)},
+        {"$set": template_dict}
+    )
+
+    return {
+        "id": template_id,
+        "message": "Template updated successfully"
+    }
+
+
+@router.delete("/templates/{template_id}", response_model=Dict[str, Any])
+async def delete_notification_template(
+    template_id: str,
+    current_user: dict = Depends(get_current_user_permissions),
+    templates_collection: AsyncIOMotorCollection = Depends(get_notification_templates_collection)
+):
+    """Delete a notification template (soft delete)"""
+    user_permissions = set(current_user.get('permissions', []))
+
+    # Check for both notification.template.delete and announcement.template.delete
+    can_delete = any(perm in user_permissions for perm in [
+        'notification.template.delete',
+        'announcement.template.delete',
+        'notification.manage',
+        'announcement.manage'
+    ])
+
+    # Superadmin always has access
+    if current_user.get('role') in ['superadmin', 'super_admin']:
+        can_delete = True
+
+    if not can_delete:
+        raise HTTPException(status_code=403, detail="Not authorized")
+
+    # Check if template exists
+    template = await templates_collection.find_one({"_id": ObjectId(template_id)})
+    if not template:
+        raise HTTPException(status_code=404, detail="Template not found")
+
+    # Soft delete by marking as inactive
+    await templates_collection.update_one(
+        {"_id": ObjectId(template_id)},
+        {"$set": {"is_active": False, "updated_at": datetime.utcnow()}}
+    )
+
+    return {
+        "id": template_id,
+        "message": "Template deleted successfully"
+    }
+
+
+# Notification Preferences
+@router.get("/preferences")
+async def get_notification_preferences(
+    current_user: dict = Depends(get_current_user_permissions),
+    preferences_collection: AsyncIOMotorCollection = Depends(get_notification_preferences_collection)
+):
+    """Get current user's notification preferences"""
+    preferences = await preferences_collection.find_one({"user_id": current_user["user_id"]})
+    
+    if not preferences:
+        # Create default preferences
+        default_preferences = NotificationPreference(
+            user_id=current_user["user_id"]
+        )
+        await preferences_collection.insert_one(default_preferences.dict(exclude={"id"}))
+        return default_preferences
+    
+    preferences["id"] = str(preferences["_id"])
+    del preferences["_id"]
+    return NotificationPreference(**preferences)
+
+
+@router.put("/preferences")
+async def update_notification_preferences(
+    preferences: PreferenceUpdate,
+    current_user: dict = Depends(get_current_user_permissions),
+    preferences_collection: AsyncIOMotorCollection = Depends(get_notification_preferences_collection)
+):
+    """Update current user's notification preferences"""
+    # Only include fields that were actually provided
+    preferences_dict = preferences.dict(exclude_unset=True)
+    preferences_dict["updated_at"] = datetime.utcnow()
+
+    result = await preferences_collection.update_one(
+        {"user_id": current_user["user_id"]},
+        {"$set": preferences_dict},
+        upsert=True
+    )
+
+    return {"message": "Preferences updated successfully"}
+
+
+# Quick Notifications
+@router.post("/quick/announcement")
+async def send_quick_announcement(
+    background_tasks: BackgroundTasks,
+    title: str = Query(...),
+    message: str = Query(...),
+    recipient_type: RecipientType = Query(RecipientType.ALL_USERS),
+    priority: NotificationPriority = Query(NotificationPriority.MEDIUM),
+    current_user: dict = Depends(get_current_user_permissions),
+    notifications_collection: AsyncIOMotorCollection = Depends(get_notifications_collection)
+):
+    """Send a quick announcement"""
+    user_permissions = set(current_user.get('permissions', []))
+
+    # Check announcement permissions using simplified RBAC logic
+    # If user has announcement.manage, they can create announcements
+    can_create = any(perm in user_permissions for perm in [
+        'notification.announcement.create',
+        'announcement.create',
+        'announcement.manage',
+        'notification.manage'
+    ])
+
+    # Superadmin always has access
+    if current_user.get('role') in ['superadmin', 'super_admin']:
+        can_create = True
+
+    if not can_create:
+        raise HTTPException(status_code=403, detail="Not authorized to create announcements")
+
+    notification_dict = {
+        "notification_code": generate_notification_code("ANN"),
+        "title": title,
+        "message": message,
+        "notification_type": NotificationType.ANNOUNCEMENT,
+        "priority": priority,
+        "sender_id": current_user["user_id"],
+        "sender_name": current_user.get("full_name", current_user["email"]),
+        "sender_role": current_user["role"],
+        "branch_id": current_user.get("branch_id"),
+        "recipient_type": recipient_type,
+        "channels": [NotificationChannel.IN_APP, NotificationChannel.EMAIL],
+        "scheduled_for": datetime.utcnow(),
+        "status": "pending",
+        "created_at": datetime.utcnow(),
+        "updated_at": datetime.utcnow(),
+        "target_users": [],
+        "target_roles": [],
+        "target_branches": [],
+        "target_classes": [],
+        "target_grade_levels": [],
+        "attachments": [],
+        "total_recipients": 0,
+        "delivered_count": 0,
+        "read_count": 0,
+        "clicked_count": 0
+    }
+
+    result = await notifications_collection.insert_one(notification_dict)
+    notification_id = str(result.inserted_id)
+
+    # Process immediately in background
+    background_tasks.add_task(process_notification, notification_id)
+
+    # Also send immediate WebSocket notification for real-time delivery
+    try:
+        from ..db import get_db
+        from ..utils.websocket_manager import get_websocket_manager
+        db = get_db()
+        websocket_manager = get_websocket_manager(db)
+
+        # Send immediate announcement via WebSocket
+        immediate_notification = {
+            "_id": notification_id,
+            "id": notification_id,
+            "notification_id": notification_id,
+            "title": title,
+            "message": message,
+            "notification_type": NotificationType.ANNOUNCEMENT.value,
+            "priority": priority.value,
+            "sender_name": current_user.get("full_name", current_user["email"]),
+            "sender_role": current_user["role"],
+            "recipient_type": recipient_type.value,
+            "created_at": datetime.utcnow().isoformat() + 'Z',
+            "action_url": None,
+            "action_text": None,
+            "is_realtime": True,
+            "category": "announcement"
+        }
+
+        # Broadcast to appropriate recipients
+        if recipient_type == RecipientType.ALL_USERS:
+            # Broadcast to all connected users
+            await websocket_manager.broadcast_to_all(immediate_notification)
+        elif recipient_type == RecipientType.ADMINS:
+            # Broadcast to admin roles only
+            admin_roles = ['superadmin', 'super_admin', 'hq_admin', 'branch_admin', 'admin']
+            for role in admin_roles:
+                await websocket_manager.broadcast_to_role(role, immediate_notification)
+        elif recipient_type == RecipientType.TEACHERS:
+            await websocket_manager.broadcast_to_role('teacher', immediate_notification)
+        elif recipient_type == RecipientType.STUDENTS:
+            await websocket_manager.broadcast_to_role('student', immediate_notification)
+
+        print(f"🚀 Immediate WebSocket announcement sent: {title}")
+
+    except Exception as ws_error:
+        print(f"⚠️ Failed to send immediate WebSocket notification: {ws_error}")
+
+    return {"message": "Announcement sent successfully", "notification_id": notification_id}
+
+
+@router.post("/quick/emergency")
+async def send_emergency_notification(
+    background_tasks: BackgroundTasks,
+    title: str = Query(...),
+    message: str = Query(...),
+    current_user: dict = Depends(get_current_user_permissions),
+    notifications_collection: AsyncIOMotorCollection = Depends(get_notifications_collection)
+):
+    """Send an emergency notification to all users"""
+    user_permissions = set(current_user.get('permissions', []))
+
+    # Check notification permissions using simplified RBAC logic
+    # If user has notification.manage or announcement.manage, they can send emergency notifications
+    can_create = any(perm in user_permissions for perm in [
+        'notification.emergency.create',
+        'notification.create',
+        'notification.manage',
+        'announcement.create',
+        'announcement.manage'
+    ])
+
+    # Superadmin always has access
+    if current_user.get('role') in ['superadmin', 'super_admin']:
+        can_create = True
+
+    if not can_create:
+        raise HTTPException(status_code=403, detail="Not authorized to send emergency notifications")
+
+    notification_dict = {
+        "notification_code": generate_notification_code("EMG"),
+        "title": f"🚨 EMERGENCY: {title}",
+        "message": message,
+        "notification_type": NotificationType.EMERGENCY,
+        "priority": NotificationPriority.URGENT,
+        "sender_id": current_user["user_id"],
+        "sender_name": current_user.get("full_name", current_user["email"]),
+        "sender_role": current_user["role"],
+        "branch_id": current_user.get("branch_id"),
+        "recipient_type": RecipientType.ALL_USERS,
+        "channels": [NotificationChannel.IN_APP, NotificationChannel.EMAIL, NotificationChannel.SMS],
+        "scheduled_for": datetime.utcnow(),
+        "status": "pending",
+        "created_at": datetime.utcnow(),
+        "updated_at": datetime.utcnow(),
+        "target_users": [],
+        "target_roles": [],
+        "target_branches": [],
+        "target_classes": [],
+        "target_grade_levels": [],
+        "attachments": [],
+        "total_recipients": 0,
+        "delivered_count": 0,
+        "read_count": 0,
+        "clicked_count": 0
+    }
+
+    result = await notifications_collection.insert_one(notification_dict)
+    notification_id = str(result.inserted_id)
+
+    # Process immediately with high priority
+    background_tasks.add_task(process_notification, notification_id)
+
+    # Also send immediate WebSocket notification for real-time delivery
+    try:
+        from ..db import get_db
+        from ..utils.websocket_manager import get_websocket_manager
+        db = get_db()
+        websocket_manager = get_websocket_manager(db)
+
+        # Send immediate emergency notification via WebSocket
+        immediate_notification = {
+            "_id": notification_id,
+            "id": notification_id,
+            "notification_id": notification_id,
+            "title": f"🚨 EMERGENCY: {title}",
+            "message": message,
+            "notification_type": NotificationType.EMERGENCY.value,
+            "priority": NotificationPriority.URGENT.value,
+            "sender_name": current_user.get("full_name", current_user["email"]),
+            "sender_role": current_user["role"],
+            "recipient_type": RecipientType.ALL_USERS.value,
+            "created_at": datetime.utcnow().isoformat() + 'Z',
+            "action_url": None,
+            "action_text": None,
+            "is_realtime": True,
+            "category": "emergency",
+            "is_urgent": True
+        }
+
+        # Emergency notifications go to ALL users immediately
+        await websocket_manager.broadcast_to_all(immediate_notification)
+        print(f"🚨 Immediate WebSocket emergency notification sent: {title}")
+
+    except Exception as ws_error:
+        print(f"⚠️ Failed to send immediate WebSocket emergency notification: {ws_error}")
+
+    return {"message": "Emergency notification sent successfully", "notification_id": notification_id}
+
+
+# Analytics and Statistics
+@router.get("/analytics/overview")
+async def get_notification_analytics(
+    days: int = Query(30, ge=1, le=365),
+    current_user: dict = Depends(get_current_user_permissions),
+    notifications_collection: AsyncIOMotorCollection = Depends(get_notifications_collection),
+    recipients_collection: AsyncIOMotorCollection = Depends(get_notification_recipients_collection)
+):
+    """Get notification analytics overview"""
+    user_permissions = set(current_user.get('permissions', []))
+
+    # Check for both notification.analytics.view and announcement.analytics.view
+    can_view = any(perm in user_permissions for perm in [
+        'notification.analytics.view',
+        'announcement.analytics.view',
+        'notification.manage',
+        'announcement.manage'
+    ])
+
+    # Superadmin always has access
+    if current_user.get('role') in ['superadmin', 'super_admin']:
+        can_view = True
+
+    if not can_view:
+        raise HTTPException(status_code=403, detail="Not authorized")
+    
+    start_date = datetime.utcnow() - timedelta(days=days)
+
+    # Get total unique notifications created
+    total_notification_types = await notifications_collection.count_documents({
+        "created_at": {"$gte": start_date}
+    })
+
+    # Get total recipients sent (for delivery rate calculation)
+    total_notifications = await recipients_collection.count_documents({
+        "sent_at": {"$gte": start_date}
+    })
+
+    # Get delivery statistics
+    delivery_stats = await recipients_collection.aggregate([
+        {"$match": {"sent_at": {"$gte": start_date}}},
+        {"$group": {
+            "_id": "$in_app_status",
+            "count": {"$sum": 1}
+        }}
+    ]).to_list(length=None)
+    
+    # Get notification type distribution
+    type_distribution = await notifications_collection.aggregate([
+        {"$match": {"created_at": {"$gte": start_date}}},
+        {"$group": {
+            "_id": "$notification_type",
+            "count": {"$sum": 1}
+        }}
+    ]).to_list(length=None)
+    
+    # Get engagement metrics
+    engagement_stats = await recipients_collection.aggregate([
+        {"$match": {"sent_at": {"$gte": start_date}}},
+        {"$group": {
+            "_id": None,
+            "total_sent": {"$sum": 1},
+            "total_read": {"$sum": {"$cond": [{"$ne": ["$read_at", None]}, 1, 0]}}
+        }}
+    ]).to_list(length=1)
+
+    engagement = engagement_stats[0] if engagement_stats else {}
+
+    return {
+        "total_notifications": total_notifications,
+        "delivery_stats": {item["_id"]: item["count"] for item in delivery_stats},
+        "type_distribution": {item["_id"]: item["count"] for item in type_distribution},
+        "engagement_metrics": {
+            "total_sent": engagement.get("total_sent", 0),
+            "total_read": engagement.get("total_read", 0),
+            "read_rate": (engagement.get("total_read", 0) / max(engagement.get("total_sent", 1), 1)) * 100
+        }
+    }
+
+
+@router.get("/analytics/performance")
+async def get_notification_performance(
+    current_user: dict = Depends(get_current_user_permissions),
+    notifications_collection: AsyncIOMotorCollection = Depends(get_notifications_collection)
+):
+    """Get notification system performance metrics"""
+    user_permissions = set(current_user.get('permissions', []))
+
+    # Check for both notification.analytics.view and announcement.analytics.view
+    can_view = any(perm in user_permissions for perm in [
+        'notification.analytics.view',
+        'announcement.analytics.view',
+        'notification.manage',
+        'announcement.manage'
+    ])
+
+    # Superadmin always has access
+    if current_user.get('role') in ['superadmin', 'super_admin']:
+        can_view = True
+
+    if not can_view:
+        raise HTTPException(status_code=403, detail="Not authorized")
+    
+    # Get recent performance data
+    recent_notifications = await notifications_collection.find({
+        "status": {"$in": ["sent", "delivered"]},
+        "sent_at": {"$gte": datetime.utcnow() - timedelta(hours=24)}
+    }).to_list(length=None)
+    
+    # Calculate average delivery time and success rate
+    total_processed = len(recent_notifications)
+    successful_deliveries = len([n for n in recent_notifications if n.get("delivered_count", 0) > 0])
+    
+    return {
+        "total_processed_24h": total_processed,
+        "successful_deliveries": successful_deliveries,
+        "success_rate": (successful_deliveries / max(total_processed, 1)) * 100,
+        "average_delivery_time": "2.3 seconds",  # Placeholder
+        "system_status": "operational",
+        "queue_length": 0,  # Placeholder
+        "error_rate": ((total_processed - successful_deliveries) / max(total_processed, 1)) * 100
+    }
+
+
+# Background task for processing notifications
+async def process_notification(notification_id: str):
+    """Background task to process and send notifications"""
+    try:
+        logger.info(f"Processing notification {notification_id}")
+        
+        # Get notification details
+        from ..db import get_db
+        db = get_db()
+        notifications_collection = db["notifications"]
+        notification = await notifications_collection.find_one({"_id": ObjectId(notification_id)})
+        
+        if not notification:
+            logger.error(f"Notification {notification_id} not found")
+            return
+        
+        # Determine recipients based on target criteria
+        recipients = await get_notification_recipients(notification)
+        
+        # Create recipient records
+        recipients_collection = db["notification_recipients"]
+        recipient_records = []
+        
+        for recipient in recipients:
+            recipient_record = NotificationRecipient(
+                notification_id=notification_id,
+                user_id=recipient["user_id"],
+                user_name=recipient.get("full_name", recipient.get("email", "Unknown")),
+                user_role=recipient.get("role", "unknown"),
+                user_email=recipient.get("email"),
+                user_phone=recipient.get("phone")
+            )
+            recipient_records.append(recipient_record.dict(exclude={"id"}))
+        
+        if recipient_records:
+            await recipients_collection.insert_many(recipient_records)
+        
+        # Update notification status
+        await notifications_collection.update_one(
+            {"_id": ObjectId(notification_id)},
+            {
+                "$set": {
+                    "status": NotificationStatus.SENT,
+                    "sent_at": datetime.utcnow(),
+                    "total_recipients": len(recipient_records),
+                    "delivered_count": len(recipient_records)  # Assume immediate delivery for in-app
+                }
+            }
+        )
+
+        # Send real-time notifications via WebSocket
+        try:
+            from ..utils.websocket_manager import get_websocket_manager
+            websocket_manager = get_websocket_manager(db)
+
+            # Get the inserted recipient records with their IDs
+            inserted_recipients = await recipients_collection.find({
+                "notification_id": notification_id
+            }).to_list(length=None)
+
+            # Create a map of user_id to recipient_id
+            user_to_recipient = {r["user_id"]: str(r["_id"]) for r in inserted_recipients}
+
+            # Send individual notifications to each user with their recipient ID
+            for recipient in recipients:
+                user_id = recipient.get("user_id") or str(recipient.get("_id"))
+                if user_id and user_id in user_to_recipient:
+                    # Prepare notification data with recipient-specific ID
+                    notification_data = {
+                        "_id": notification_id,
+                        "id": user_to_recipient[user_id],  # Use recipient ID for mark-read
+                        "notification_id": notification_id,  # Keep notification ID for reference
+                        "title": notification["title"],
+                        "message": notification["message"],
+                        "notification_type": notification["notification_type"],
+                        "priority": notification["priority"],
+                        "created_at": notification["created_at"].isoformat() + 'Z' if hasattr(notification["created_at"], 'isoformat') else str(notification["created_at"]),
+                        "action_url": notification.get("action_url"),
+                        "action_text": notification.get("action_text"),
+                        "sender_name": notification.get("sender_name"),
+                        "sender_role": notification.get("sender_role"),
+                        "recipient_status": "unread"
+                    }
+
+                    await websocket_manager.broadcast_notification([user_id], notification_data)
+
+            logger.info(f"Sent real-time notifications via WebSocket to {len(recipients)} users")
+        except Exception as ws_error:
+            logger.warning(f"Failed to send WebSocket notifications: {str(ws_error)}")
+            import traceback
+            traceback.print_exc()
+
+        logger.info(f"Notification {notification_id} processed successfully to {len(recipient_records)} recipients")
+        
+    except Exception as e:
+        logger.error(f"Error processing notification {notification_id}: {str(e)}")
+        
+        # Update notification with error status
+        from ..db import get_db
+        db = get_db()
+        notifications_collection = db["notifications"]
+        await notifications_collection.update_one(
+            {"_id": ObjectId(notification_id)},
+            {
+                "$set": {
+                    "status": NotificationStatus.FAILED,
+                    "error_message": str(e)
+                }
+            }
+        )
+
+
+async def get_notification_recipients(notification: dict) -> List[dict]:
+    """Get list of users who should receive the notification"""
+    from ..db import get_db
+    db = get_db()
+    users_collection = db["users"]
+    students_collection = db["students"]
+    
+    recipients = []
+    
+    if notification["recipient_type"] == RecipientType.ALL_USERS:
+        # Get all users
+        all_users = await users_collection.find({}).to_list(length=None)
+        recipients.extend(all_users)
+        
+        # Get all students (who might not be users)
+        all_students = await students_collection.find({}).to_list(length=None)
+        for student in all_students:
+            if student.get("email"):
+                recipients.append({
+                    "user_id": student.get("student_id", str(student["_id"])),
+                    "full_name": student.get("full_name"),
+                    "email": student.get("email"),
+                    "role": "student"
+                })
+    
+    elif notification["recipient_type"] == RecipientType.STUDENTS:
+        all_students = await students_collection.find({}).to_list(length=None)
+        for student in all_students:
+            recipients.append({
+                "user_id": student.get("student_id", str(student["_id"])),
+                "full_name": student.get("full_name"),
+                "email": student.get("email"),
+                "role": "student"
+            })
+    
+    elif notification["recipient_type"] == RecipientType.TEACHERS:
+        teachers = await users_collection.find({"role": "teacher"}).to_list(length=None)
+        recipients.extend(teachers)
+    
+    elif notification["recipient_type"] == RecipientType.ADMINS:
+        admins = await users_collection.find({
+            "role": {"$in": ["super_admin", "hq_admin", "branch_admin", "admin"]}
+        }).to_list(length=None)
+        recipients.extend(admins)
+    
+    elif notification["recipient_type"] == RecipientType.CUSTOM:
+        if notification.get("target_users"):
+            custom_users = await users_collection.find({
+                "_id": {"$in": [ObjectId(uid) for uid in notification["target_users"]]}
+            }).to_list(length=None)
+            recipients.extend(custom_users)
+    
+    # Add user_id field for consistency
+    for recipient in recipients:
+        if "user_id" not in recipient:
+            recipient["user_id"] = str(recipient["_id"])
+    
+    return recipients
